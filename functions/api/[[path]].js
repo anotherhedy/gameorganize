@@ -301,6 +301,71 @@ export async function onRequest(context) {
     }
   }
 
+  // 公开静态封面图与匿名只读高频接口接入 Cloudflare 边缘缓存，减少国内用户跨境回源 Supabase 延迟
+  const isGetOrHead = request.method === 'GET' || request.method === 'HEAD';
+  const isPublicStorage = isGetOrHead && pathname.startsWith('/storage/v1/object/public/');
+  const hasAuthHeader = Boolean(request.headers.get('authorization'));
+  const isCacheablePublicRest =
+    request.method === 'GET' &&
+    !hasAuthHeader &&
+    (pathname === '/rest/v1/games' || pathname === '/rest/v1/game_stats');
+
+  if (isPublicStorage || isCacheablePublicRest) {
+    const cache = caches.default;
+    const cacheKey = new Request(url.toString(), { method: 'GET' });
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const hitHeaders = new Headers(cached.headers);
+      hitHeaders.set('X-SEA-Cache', 'HIT');
+      hitHeaders.set('Access-Control-Allow-Origin', '*');
+      hitHeaders.set('Access-Control-Allow-Headers', '*');
+      return new Response(request.method === 'HEAD' ? null : cached.body, {
+        status: cached.status,
+        statusText: cached.statusText,
+        headers: hitHeaders,
+      });
+    }
+
+    const upstreamHeaders = new Headers(request.headers);
+    upstreamHeaders.delete('host');
+    const resp = await fetch(targetUrl, {
+      method: request.method === 'HEAD' ? 'GET' : request.method,
+      headers: upstreamHeaders,
+    });
+
+    const outHeaders = new Headers(resp.headers);
+    outHeaders.set('Access-Control-Allow-Origin', '*');
+    outHeaders.set('Access-Control-Allow-Headers', '*');
+    outHeaders.set('X-SEA-Cache', 'MISS');
+
+    if (resp.ok) {
+      if (isPublicStorage) {
+        // 社区投稿封面文件名带时间戳+随机串，内容不可变，边缘长缓存 7 天
+        outHeaders.set('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400');
+      } else {
+        // 匿名游戏列表/浏览量短缓存 60 秒，兼顾实时性与边缘加速
+        outHeaders.set('Cache-Control', 'public, max-age=30, s-maxage=60, stale-while-revalidate=300');
+      }
+      const responseToCache = new Response(resp.body, {
+        status: resp.status,
+        statusText: resp.statusText,
+        headers: outHeaders,
+      });
+      context.waitUntil(cache.put(cacheKey, responseToCache.clone()));
+      return new Response(request.method === 'HEAD' ? null : responseToCache.body, {
+        status: responseToCache.status,
+        statusText: responseToCache.statusText,
+        headers: responseToCache.headers,
+      });
+    }
+
+    return new Response(request.method === 'HEAD' ? null : resp.body, {
+      status: resp.status,
+      statusText: resp.statusText,
+      headers: outHeaders,
+    });
+  }
+
   // 原样转发 headers，supabase-js 已带 anon key
   const headers = new Headers(request.headers);
   headers.delete('host');

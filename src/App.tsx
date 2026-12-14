@@ -1,35 +1,53 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { Header } from './components/layout/Header';
 import { GameCard } from './components/game/GameCard';
-import { Search, Flame, Sparkles, Dices, X, ArrowUp, Loader2, Filter, Clock, ArrowUpDown, ChevronDown, Sliders, Database, CheckCircle2, Circle, Activity, AlertTriangle, RefreshCw } from 'lucide-react';
-import { fetchGameStats, fetchWeeklyGameStats, incrementGameViews, fetchAllGames, fetchPendingCount, detectApiBase, fetchProfile, updateSolvedGames } from './services/supabase/api';
+import { Search, Flame, Sparkles, Dices, X, ArrowUp, Loader2, Filter, Clock, ArrowUpDown, ChevronDown, Sliders, Database, CheckCircle2, Circle, Activity, AlertTriangle, RefreshCw, LogIn, LogOut, CircleUserRound } from 'lucide-react';
+import { fetchGameStats, fetchWeeklyGameStats, incrementGameViews, fetchAllGames, fetchPendingCount, detectApiBase, fetchProfile, updateSolvedGames, getCachedGames, saveCachedGames } from './services/supabase/api';
 import { GameData, GameSubmission, AdminRole } from './types';
-import { RingLoader, PuffLoader } from 'react-spinners';
+import { PuffLoader } from 'react-spinners';
 import { FloatingEntry } from './components/intel/FloatingEntry';
 import { VirtuosoGrid } from 'react-virtuoso';
-import * as OpenCC from 'opencc-js';
+import { supabase } from './services/supabase/supabaseClient';
 
-// Initialize converter for simplified/traditional conversion
-const t2s = OpenCC.Converter({ from: 't', to: 'cn' });
-const s2t = OpenCC.Converter({ from: 'cn', to: 't' });
+type OpenCCConverters = {
+  t2s: (text: string) => string;
+  s2t: (text: string) => string;
+};
 
-const IntelligenceWall = React.lazy(() => 
+let openCCPromise: Promise<OpenCCConverters> | null = null;
+function loadOpenCC(): Promise<OpenCCConverters> {
+  if (!openCCPromise) {
+    openCCPromise = import('opencc-js').then((OpenCC) => ({
+      t2s: OpenCC.Converter({ from: 't', to: 'cn' }),
+      s2t: OpenCC.Converter({ from: 'cn', to: 't' }),
+    }));
+  }
+  return openCCPromise;
+}
+
+const IntelligenceWall = React.lazy(() =>
   import('./components/intel/IntelligenceWall').then(module => ({ default: module.IntelligenceWall }))
+);
+const AuthModal = React.lazy(() =>
+  import('./components/auth/AuthModal').then(module => ({ default: module.AuthModal }))
+);
+const UserDashboard = React.lazy(() =>
+  import('./components/auth/UserDashboard').then(module => ({ default: module.UserDashboard }))
+);
+const AdminCMS = React.lazy(() =>
+  import('./components/admin/AdminCMS').then(module => ({ default: module.AdminCMS }))
+);
+const SubmitGameModal = React.lazy(() =>
+  import('./components/game/SubmitGameModal').then(module => ({ default: module.SubmitGameModal }))
 );
 
 type SortOption = 'releaseDate' | 'views';
 type DurationFilter = 'all' | '<1h' | '1h-3h' | '>3h';
 type TabOption = 'all' | 'popular' | 'new';
 
-import { AuthModal } from './components/auth/AuthModal';
-import { UserDashboard } from './components/auth/UserDashboard';
-import { AdminCMS } from './components/admin/AdminCMS';
-import { SubmitGameModal } from './components/game/SubmitGameModal';
-import { supabase } from './services/supabase/supabaseClient';
-import { LogIn, User as UserIcon, LogOut, Settings, CircleUserRound } from 'lucide-react';
-
 const App: React.FC = () => {
-  const [games, setGames] = useState<GameData[]>([]);
+  const initialCachedGames = useMemo(() => getCachedGames(), []);
+  const [games, setGames] = useState<GameData[]>(() => initialCachedGames ?? []);
   const [user, setUser] = useState<any>(null);
   const [profile, setProfile] = useState<any>(null); // 新增：存放数据库里的用户信息
   const [solvedGameIds, setSolvedGameIds] = useState<Set<string>>(new Set<string>());
@@ -41,6 +59,7 @@ const App: React.FC = () => {
   const [gameToEdit, setGameToEdit] = useState<GameData | null>(null); // 新增：待编辑的游戏
   const [editingSubmission, setEditingSubmission] = useState<GameSubmission | null>(null); // 编辑已有投稿
   const [searchTerm, setSearchTerm] = useState('');
+  const [converters, setConverters] = useState<OpenCCConverters | null>(null);
   const [gameStats, setGameStats] = useState<Record<string, number>>({});
   const [weeklyGameStats, setWeeklyGameStats] = useState<Record<string, number>>({});
   const [isWeeklyRankingWarmingUp, setIsWeeklyRankingWarmingUp] = useState(true);
@@ -57,7 +76,7 @@ const App: React.FC = () => {
   });
   const [randomGame, setRandomGame] = useState<GameData | null>(null);
   const [isPicking, setIsPicking] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(() => !initialCachedGames);
   const [initError, setInitError] = useState<string | null>(null);
   const [retryKey, setRetryKey] = useState(0);
   const [isFilterOpen, setIsFilterOpen] = useState(false);
@@ -65,9 +84,9 @@ const App: React.FC = () => {
   const [showIntelWall, setShowIntelWall] = useState(false);
   const [activeTab, setActiveTab] = useState<TabOption>('all');
   const resultsRef = useRef<HTMLDivElement>(null);
-  const prevSearchTermRef = useRef('');
   // 随机抽取防连点：ref 同步标记，阻止多个入口（面板/弹窗重抽）在同帧内堆叠多个定时器
   const isPickingRef = useRef(false);
+  const hasGamesRef = useRef((initialCachedGames?.length ?? 0) > 0);
 
   // 计算管理员角色：以 profiles.role 为唯一权威（该列已对用户只读，见 002_role_security.sql）
   // 不再回退 user_metadata.role（那是用户可自写的字段，且旧 metadata-only 管理员已由迁移搬到 profiles.role）
@@ -81,81 +100,88 @@ const App: React.FC = () => {
 
   // Use useCallback to prevent unnecessary re-renders of GameCard components
   const handleGamePlay = React.useCallback((id: string) => {
-    console.log('Incrementing views for:', id);
-    incrementGameViews(id).then(() => {
-      // 增加本地状态，以便立即看到效果
-      setGameStats(prev => ({
+    const shouldUpdateWeekly = !isWeeklyRankingWarmingUp;
+    // 乐观 +1，若远端 RPC 失败则回滚，避免前后端计数长期漂移
+    setGameStats(prev => ({
+      ...prev,
+      [id]: (prev[id] || 0) + 1
+    }));
+    if (shouldUpdateWeekly) {
+      setWeeklyGameStats(prev => ({
         ...prev,
         [id]: (prev[id] || 0) + 1
       }));
-      if (!isWeeklyRankingWarmingUp) {
-        setWeeklyGameStats(prev => ({
+    }
+
+    incrementGameViews(id).then((ok) => {
+      if (!ok) {
+        setGameStats(prev => ({
           ...prev,
-          [id]: (prev[id] || 0) + 1
+          [id]: Math.max(0, (prev[id] || 1) - 1)
         }));
+        if (shouldUpdateWeekly) {
+          setWeeklyGameStats(prev => ({
+            ...prev,
+            [id]: Math.max(0, (prev[id] || 1) - 1)
+          }));
+        }
       }
     });
   }, [isWeeklyRankingWarmingUp]);
 
-  // Scroll logic for searching (Debounced to avoid lag while typing/deleting)
+  // 仅在用户输入中文搜索词时按需懒加载 OpenCC 词典，首屏不打包 >1MB 简繁字典
   useEffect(() => {
-    const isSearching = searchTerm.trim() !== '';
-    const wasSearching = prevSearchTermRef.current.trim() !== '';
-
-    if (isSearching) {
-      if (resultsRef.current) {
-        // Use requestAnimationFrame to avoid forced reflow in some browsers
-        const timeoutId = setTimeout(() => {
-          requestAnimationFrame(() => {
-            resultsRef.current?.scrollIntoView({ 
-              behavior: 'smooth', 
-              block: 'start' 
-            });
-          });
-        }, 800); // Increased delay for better typing performance on mobile
-        return () => clearTimeout(timeoutId);
-      }
-    } else if (searchTerm === '' && wasSearching) {
-      // Only scroll back to top if the search was explicitly cleared
-      scrollToTop();
+    if (converters) return;
+    if (/[\u3400-\u9fff]/.test(searchTerm)) {
+      loadOpenCC()
+        .then(setConverters)
+        .catch((err) => console.warn('Failed to load OpenCC:', err));
     }
-    
-    // Update the ref for next render
-    prevSearchTermRef.current = searchTerm;
-  }, [searchTerm]);
+  }, [searchTerm, converters]);
+
+  // 仅管理员/内容编辑才拉取待审核投稿数，避免普通游客首屏多余请求 game_submissions
+  useEffect(() => {
+    if (!isAdmin) {
+      setPendingCount(0);
+      return;
+    }
+    fetchPendingCount()
+      .then((count) => setPendingCount(count))
+      .catch(() => {});
+  }, [isAdmin]);
 
   useEffect(() => {
     const initApp = async () => {
       try {
-        // 0. 提前探测最优路线（海外直连 vs 国内代理），后续所有请求复用结果
+        // 0. 触发选路（首次立即返回 /api 不阻塞，后台静默探测直连）
         detectApiBase().catch(() => {});
 
-        // 1. First fetch critical game data from Supabase (formerly from JSON)
+        // 1. 拉取最新游戏档案；同时并行拉取统计数据，缩短首屏总耗时
+        const statsPromise = fetchGameStats()
+          .then(stats => setGameStats(stats))
+          .catch(err => console.error('Failed to fetch game stats:', err));
+
+        const weeklyPromise = fetchWeeklyGameStats()
+          .then(({ stats, isWarmingUp }) => {
+            setWeeklyGameStats(stats);
+            setIsWeeklyRankingWarmingUp(isWarmingUp);
+          })
+          .catch(err => console.error('Failed to fetch weekly game stats:', err));
+
         const gamesData = await fetchAllGames();
         setGames(gamesData);
-        setIsLoading(false); 
+        hasGamesRef.current = gamesData.length > 0;
+        saveCachedGames(gamesData);
+        setInitError(null);
+        setIsLoading(false);
 
-        // 2. Then fetch non-critical stats in background
-        fetchGameStats().then(stats => {
-          setGameStats(stats);
-        }).catch(err => {
-          console.error('Failed to fetch game stats:', err);
-        });
-
-        fetchWeeklyGameStats().then(({ stats, isWarmingUp }) => {
-          setWeeklyGameStats(stats);
-          setIsWeeklyRankingWarmingUp(isWarmingUp);
-        }).catch(err => {
-          console.error('Failed to fetch weekly game stats:', err);
-        });
-
-        // 3. Fetch pending count for admin badge
-        fetchPendingCount().then(count => {
-          setPendingCount(count);
-        }).catch(() => {});
+        await Promise.allSettled([statsPromise, weeklyPromise]);
       } catch (error) {
         console.error('Failed to initialize app:', error);
-        setInitError('数据加载失败，请检查网络连接后重试');
+        // 已有本地缓存数据时静默保留展示，不打断浏览
+        if (!hasGamesRef.current) {
+          setInitError('数据加载失败，请检查网络连接后重试');
+        }
         setIsLoading(false);
       }
     };
@@ -163,18 +189,21 @@ const App: React.FC = () => {
     initApp();
 
     // Listen for auth state changes
+    let activeSubscription: { unsubscribe: () => void } | null = null;
+    let isCancelled = false;
+
     const setupAuth = async () => {
       // 1. 获取初始会话
-      const { data: { session }, error } = await supabase.auth.getSession();
+      const { data: { session } } = await supabase.auth.getSession();
+      if (isCancelled) return;
       const currentUser = session?.user ?? null;
       setUser(currentUser);
 
       if (currentUser) {
         // 同时拉取 Profile 信息
         const profileData = await fetchProfile(currentUser.id);
-        if (profileData) {
+        if (!isCancelled && profileData) {
           setProfile(profileData);
-          // 从 profile 恢复已侦破进度
           if (profileData.solved_game_ids) {
             setSolvedGameIds(new Set<string>(profileData.solved_game_ids));
           }
@@ -186,7 +215,7 @@ const App: React.FC = () => {
         const updatedUser = session?.user ?? null;
         console.log('认证状态变更事件:', _event);
         setUser(updatedUser);
-        
+
         if (updatedUser) {
           const profileData = await fetchProfile(updatedUser.id);
           if (profileData) {
@@ -202,24 +231,29 @@ const App: React.FC = () => {
 
         if (_event === 'SIGNED_IN' || _event === 'USER_UPDATED') {
           setIsAuthModalOpen(false);
-          setIsDashboardOpen(false); // 新增：用户信息更新后自动关闭用户中心
+          setIsDashboardOpen(false);
         }
       });
 
-      return subscription;
+      if (isCancelled) {
+        subscription.unsubscribe();
+      } else {
+        activeSubscription = subscription;
+      }
     };
 
-    const authSubscriptionPromise = setupAuth();
+    setupAuth();
 
     const handleScroll = () => {
       setShowScrollTop(window.scrollY > 300);
     };
 
     window.addEventListener('scroll', handleScroll, { passive: true });
-    
+
     return () => {
+      isCancelled = true;
       window.removeEventListener('scroll', handleScroll);
-      authSubscriptionPromise.then(sub => sub.unsubscribe());
+      activeSubscription?.unsubscribe();
     };
   }, [retryKey]);
 
@@ -278,20 +312,98 @@ const App: React.FC = () => {
       .slice(0, 6);
   }, [games]);
 
-  // Performance optimized filter logic
+  // Performance optimized filter logic (supports title, author & description; lazy OpenCC for CJK)
   const searchableGames = useMemo(() => {
-    return games.map(game => ({
-      ...game,
-      _searchStrings: {
-        titleS: t2s(game.title.toLowerCase()),
-        titleT: s2t(game.title.toLowerCase()),
-        authorS: t2s((game.author?.text || '').toLowerCase()),
-        authorT: s2t((game.author?.text || '').toLowerCase()),
-        titleOrig: game.title.toLowerCase(),
-        authorOrig: (game.author?.text || '').toLowerCase()
-      }
-    }));
-  }, [games]);
+    return games.map(game => {
+      const titleOrig = (game.title || '').toLowerCase();
+      const authorOrig = (game.author?.text || '').toLowerCase();
+      const descOrig = (game.description || '').toLowerCase();
+      return {
+        ...game,
+        _searchStrings: {
+          titleOrig,
+          authorOrig,
+          descOrig,
+          titleS: converters ? converters.t2s(titleOrig) : titleOrig,
+          titleT: converters ? converters.s2t(titleOrig) : titleOrig,
+          authorS: converters ? converters.t2s(authorOrig) : authorOrig,
+          authorT: converters ? converters.s2t(authorOrig) : authorOrig,
+          descS: converters ? converters.t2s(descOrig) : descOrig,
+          descT: converters ? converters.s2t(descOrig) : descOrig,
+        }
+      };
+    });
+  }, [games, converters]);
+
+  // 当前已激活的筛选条件列表（用于筛选器角标与外显 Chip）
+  const activeFilterChips = useMemo(() => {
+    const chips: Array<{ key: string; label: string; onClear: () => void }> = [];
+    if (user && solvedFilter !== 'all') {
+      chips.push({
+        key: 'solved',
+        label: solvedFilter === 'played' ? '进度: 已破案' : '进度: 未侦破',
+        onClear: () => setSolvedFilter('all'),
+      });
+    }
+    if (durationFilter !== 'all') {
+      chips.push({
+        key: 'duration',
+        label: `时长: ${durationFilter}`,
+        onClear: () => setDurationFilter('all'),
+      });
+    }
+    if (tagsFilter.sound === true) {
+      chips.push({
+        key: 'sound',
+        label: '标签: 有声音',
+        onClear: () => setTagsFilter(prev => ({ ...prev, sound: null })),
+      });
+    }
+    if (tagsFilter.jumpscare === true) {
+      chips.push({
+        key: 'jumpscare',
+        label: '标签: 微恐',
+        onClear: () => setTagsFilter(prev => ({ ...prev, jumpscare: null })),
+      });
+    }
+    if (platformFilter.pc === true) {
+      chips.push({
+        key: 'pc',
+        label: '平台: PC',
+        onClear: () => setPlatformFilter(prev => ({ ...prev, pc: null })),
+      });
+    }
+    if (platformFilter.pe === true) {
+      chips.push({
+        key: 'pe',
+        label: '平台: 手机',
+        onClear: () => setPlatformFilter(prev => ({ ...prev, pe: null })),
+      });
+    }
+    if (sortBy === 'views') {
+      chips.push({
+        key: 'sort',
+        label: '排序: 浏览量',
+        onClear: () => setSortBy('releaseDate'),
+      });
+    }
+    return chips;
+  }, [user, solvedFilter, durationFilter, tagsFilter, platformFilter, sortBy]);
+
+  const activeFilterCount = activeFilterChips.length;
+
+  const resetAllFilters = useCallback(() => {
+    setSolvedFilter('all');
+    setDurationFilter('all');
+    setTagsFilter({ sound: null, jumpscare: null });
+    setPlatformFilter({ pc: null, pe: null });
+    setSortBy('releaseDate');
+  }, []);
+
+  const resetSearchAndFilters = useCallback(() => {
+    setSearchTerm('');
+    resetAllFilters();
+  }, [resetAllFilters]);
 
   // Helper to parse duration string to minutes
   const parseDurationMinutes = (durationStr: string): number => {
@@ -318,20 +430,21 @@ const App: React.FC = () => {
   // Filter games based on search term, tags, duration and sorting
   const filteredGames = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
-    const simplifiedTerm = t2s(term);
-    const traditionalTerm = s2t(term);
+    const simplifiedTerm = converters ? converters.t2s(term) : term;
+    const traditionalTerm = converters ? converters.s2t(term) : term;
 
     let result = searchableGames.filter(game => {
       // 0. Played/Unplayed Filter
       if (solvedFilter === 'played' && !solvedGameIds.has(game.id)) return false;
       if (solvedFilter === 'unplayed' && solvedGameIds.has(game.id)) return false;
 
-      // 1. Text Search (Title/Author)
-      const { titleS, titleT, authorS, authorT, titleOrig, authorOrig } = game._searchStrings;
-      const textMatch = !term || 
+      // 1. Text Search (Title / Author / Description)
+      const { titleS, titleT, authorS, authorT, descS, descT, titleOrig, authorOrig, descOrig } = game._searchStrings;
+      const textMatch = !term ||
         titleOrig.includes(term) || titleS.includes(simplifiedTerm) || titleT.includes(traditionalTerm) ||
-        authorOrig.includes(term) || authorS.includes(simplifiedTerm) || authorT.includes(traditionalTerm);
-      
+        authorOrig.includes(term) || authorS.includes(simplifiedTerm) || authorT.includes(traditionalTerm) ||
+        descOrig.includes(term) || descS.includes(simplifiedTerm) || descT.includes(traditionalTerm);
+
       if (!textMatch) return false;
 
       // 2. Tag Filters
@@ -367,11 +480,17 @@ const App: React.FC = () => {
         return new Date(b.releaseDate).getTime() - new Date(a.releaseDate).getTime();
       }
     });
-  }, [searchTerm, searchableGames, tagsFilter, platformFilter, durationFilter, sortBy, gameStats, solvedFilter, solvedGameIds]);
+  }, [searchTerm, searchableGames, converters, tagsFilter, platformFilter, durationFilter, sortBy, gameStats, solvedFilter, solvedGameIds]);
 
   const handleGameAdded = () => {
-    fetchAllGames().then(data => setGames(data));
-    fetchPendingCount().then(count => setPendingCount(count)).catch(() => {});
+    fetchAllGames().then(data => {
+      setGames(data);
+      hasGamesRef.current = data.length > 0;
+      saveCachedGames(data);
+    });
+    if (isAdmin) {
+      fetchPendingCount().then(count => setPendingCount(count)).catch(() => {});
+    }
     setGameToEdit(null);
   };
 
@@ -409,25 +528,6 @@ const App: React.FC = () => {
   };
 
   // --- 提前返回区：所有 hooks 已定义完毕，以下是纯 JSX 分支 ---
-
-  if (isLoading) {
-    return (
-      <div className="min-h-screen bg-archive-dark flex flex-col items-center justify-center gap-6 relative overflow-hidden">
-        <div className="absolute w-[500px] h-[500px] bg-purple-600/10 blur-[120px] rounded-full -z-10 animate-pulse" />
-        <div className="relative filter drop-shadow-[0_0_15px_rgba(168,85,247,0.6)]">
-          <RingLoader
-            color="#c084fc"
-            loading={isLoading}
-            size={120}
-            speedMultiplier={1}
-          />
-        </div>
-        <p className="text-purple-400/90 text-sm tracking-[0.3em] animate-pulse drop-shadow-[0_0_8px_rgba(168,85,247,0.8)] font-light">
-          正在接入档案库...
-        </p>
-      </div>
-    );
-  }
 
   if (showIntelWall) {
     return (
@@ -551,13 +651,28 @@ const App: React.FC = () => {
           
           <div className="relative w-full sm:w-auto">
              <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500" size={16} />
-             <input 
-                type="text" 
-                placeholder="检索 (名称/作者)..." 
+             <input
+                type="text"
+                placeholder="检索 (名称/作者/简介)..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className="bg-white/5 border border-white/10 rounded-full py-2 pl-10 pr-4 text-sm text-white focus:outline-none focus:border-purple-500/50 focus:bg-white/10 transition-all w-full sm:w-64"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && searchTerm.trim()) {
+                    resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }
+                }}
+                className="bg-white/5 border border-white/10 rounded-full py-2 pl-10 pr-9 text-sm text-white focus:outline-none focus:border-purple-500/50 focus:bg-white/10 transition-all w-full sm:w-64"
              />
+             {searchTerm && (
+               <button
+                 type="button"
+                 onClick={() => setSearchTerm('')}
+                 aria-label="清空搜索"
+                 className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-full text-gray-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+               >
+                 <X size={14} />
+               </button>
+             )}
           </div>
 
           <div className="hidden sm:block flex items-center gap-3">
@@ -617,47 +732,57 @@ const App: React.FC = () => {
         </div>
       </nav>
 
-      <AuthModal 
-        isOpen={isAuthModalOpen} 
-        onClose={() => setIsAuthModalOpen(false)} 
-      />
+      <React.Suspense fallback={null}>
+        {isAuthModalOpen && (
+          <AuthModal
+            isOpen={isAuthModalOpen}
+            onClose={() => setIsAuthModalOpen(false)}
+          />
+        )}
 
-      <UserDashboard
-        isOpen={isDashboardOpen}
-        onClose={() => setIsDashboardOpen(false)}
-        user={user}
-        profile={profile}
-        onProfileUpdate={handleProfileUpdate}
-        solvedGameIds={solvedGameIds}
-        games={games}
-        isAdmin={isAdmin}
-        isSuperAdmin={isSuperAdmin}
-        pendingCount={pendingCount}
-        onOpenSubmit={() => { setEditingSubmission(null); setIsSubmitModalOpen(true); }}
-        onEditSubmission={(sub) => { setEditingSubmission(sub); setIsSubmitModalOpen(true); }}
-        onOpenCMS={() => setIsAdminCMSOpen(true)}
-        onRandomPick={handleRandomPick}
-      />
+        {isDashboardOpen && (
+          <UserDashboard
+            isOpen={isDashboardOpen}
+            onClose={() => setIsDashboardOpen(false)}
+            user={user}
+            profile={profile}
+            onProfileUpdate={handleProfileUpdate}
+            solvedGameIds={solvedGameIds}
+            games={games}
+            isAdmin={isAdmin}
+            isSuperAdmin={isSuperAdmin}
+            pendingCount={pendingCount}
+            onOpenSubmit={() => { setEditingSubmission(null); setIsSubmitModalOpen(true); }}
+            onEditSubmission={(sub) => { setEditingSubmission(sub); setIsSubmitModalOpen(true); }}
+            onOpenCMS={() => setIsAdminCMSOpen(true)}
+            onRandomPick={handleRandomPick}
+          />
+        )}
 
-      <SubmitGameModal
-        isOpen={isSubmitModalOpen}
-        onClose={() => { setIsSubmitModalOpen(false); setEditingSubmission(null); }}
-        userId={user?.id}
-        isSuperAdmin={isSuperAdmin}
-        onSubmitted={handleGameAdded}
-        editSubmission={editingSubmission}
-      />
+        {isSubmitModalOpen && (
+          <SubmitGameModal
+            isOpen={isSubmitModalOpen}
+            onClose={() => { setIsSubmitModalOpen(false); setEditingSubmission(null); }}
+            userId={user?.id}
+            isSuperAdmin={isSuperAdmin}
+            onSubmitted={handleGameAdded}
+            editSubmission={editingSubmission}
+          />
+        )}
 
-      <AdminCMS
-        isOpen={isAdminCMSOpen}
-        onClose={() => {
-          setIsAdminCMSOpen(false);
-          setGameToEdit(null);
-        }}
-        onGameAdded={handleGameAdded}
-        gameToEdit={gameToEdit}
-        isSuperAdmin={isSuperAdmin}
-      />
+        {isAdminCMSOpen && (
+          <AdminCMS
+            isOpen={isAdminCMSOpen}
+            onClose={() => {
+              setIsAdminCMSOpen(false);
+              setGameToEdit(null);
+            }}
+            onGameAdded={handleGameAdded}
+            gameToEdit={gameToEdit}
+            isSuperAdmin={isSuperAdmin}
+          />
+        )}
+      </React.Suspense>
 
       {/* Hero Header */}
       <Header />
@@ -711,9 +836,14 @@ const App: React.FC = () => {
             {/* Popular Games View */}
             {activeTab === 'popular' && (
               <section className="mb-10 sm:mb-12">
-                <div className="flex items-center gap-2 mb-4 sm:mb-6 border-b border-white/10 pb-2">
-                  <Flame className="text-orange-500" size={20} />
-                  <h2 className="text-xl sm:text-2xl font-bold text-white tracking-wide">本周最热</h2>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-4 sm:mb-6 border-b border-white/10 pb-2">
+                  <div className="flex items-center gap-2">
+                    <Flame className="text-orange-500" size={20} />
+                    <h2 className="text-xl sm:text-2xl font-bold text-white tracking-wide">本周最热</h2>
+                  </div>
+                  <span className="text-[11px] sm:text-xs text-gray-400">
+                    {isWeeklyRankingWarmingUp ? '按累计热度过渡展示（周榜数据积累中）' : '按近 7 天真实启动量实时排序'}
+                  </span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
                   {popularGames.map((game, index) => (
@@ -721,6 +851,7 @@ const App: React.FC = () => {
                       key={game.id} 
                       game={game} 
                       views={gameStats[game.id] || 0}
+                      weeklyLaunches={!isWeeklyRankingWarmingUp ? (weeklyGameStats[game.id] || 0) : undefined}
                       onPlay={handleGamePlay} 
                       priority={index < 3}
                       isAdmin={isAdmin}
@@ -926,14 +1057,19 @@ const App: React.FC = () => {
                       {/* Toggle Button */}
                       <button
                         onClick={() => setIsFilterOpen(!isFilterOpen)}
-                        className={`flex items-center gap-2 px-4 py-2 rounded-xl transition-all duration-300 border shadow-lg ${
-                          isFilterOpen 
+                        className={`flex items-center gap-2 px-4 py-2 rounded-xl transition-all duration-300 border shadow-lg cursor-pointer ${
+                          isFilterOpen || activeFilterCount > 0
                           ? 'bg-purple-600 border-purple-500 text-white shadow-purple-500/40 scale-105' 
                           : 'bg-white/5 border-white/10 text-gray-400 hover:bg-white/10 hover:border-white/20 hover:scale-105'
                         }`}
                       >
                         <Sliders size={18} />
                         <span className="font-bold text-sm tracking-wide">筛选器</span>
+                        {activeFilterCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px] font-bold leading-none text-white">
+                            {activeFilterCount}
+                          </span>
+                        )}
                         <ChevronDown size={16} className={`transition-transform duration-500 ${isFilterOpen ? 'rotate-180' : ''}`} />
                       </button>
                     </div>
@@ -1069,19 +1205,74 @@ const App: React.FC = () => {
           </div>
         )}
 
-        {/* Results Counter - Only show when searching or in Archive Tab */}
+        {/* Results Counter & Active Filter Chips */}
         {(searchTerm || activeTab === 'all') && (
-          <div 
+          <div
             ref={resultsRef}
-            className="mb-6 flex items-center gap-2 text-xs sm:text-sm text-gray-500 scroll-mt-20 animate-in fade-in duration-700"
+            className="mb-6 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-gray-500 scroll-mt-20 animate-in fade-in duration-500"
           >
-            <div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
-            <span>已检索到 {filteredGames.length} 份特殊档案</span>
+            <div className="flex items-center gap-2">
+              <div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
+              <span>{isLoading ? '正在接入档案库...' : `已检索到 ${filteredGames.length} 份特殊档案`}</span>
+            </div>
+
+            {activeFilterChips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeFilterChips.map((chip) => (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    onClick={chip.onClear}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-purple-500/15 border border-purple-500/30 text-[11px] text-purple-200 hover:bg-purple-500/25 transition-colors cursor-pointer"
+                  >
+                    <span>{chip.label}</span>
+                    <X size={11} />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="text-[11px] text-gray-400 hover:text-white underline px-1.5 py-1 cursor-pointer"
+                >
+                  重置筛选
+                </button>
+              </div>
+            )}
           </div>
         )}
 
-      {/* Grid Layout - Virtualized for performance */}
-      {filteredGames.length > 0 ? (
+      {/* Grid Layout - Skeleton on first visit, Virtualized for performance */}
+      {isLoading ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <div
+              key={idx}
+              className="min-h-[340px] rounded-xl bg-[#11111a] border border-white/10 p-6 flex flex-col justify-between animate-pulse"
+            >
+              <div className="space-y-4">
+                <div className="flex justify-end gap-2">
+                  <div className="h-5 w-14 rounded bg-white/10" />
+                  <div className="h-5 w-14 rounded bg-white/10" />
+                  <div className="h-5 w-12 rounded bg-white/10" />
+                </div>
+                <div className="h-7 w-2/3 rounded bg-white/10" />
+                <div className="space-y-2">
+                  <div className="h-3.5 w-full rounded bg-white/5" />
+                  <div className="h-3.5 w-5/6 rounded bg-white/5" />
+                  <div className="h-3.5 w-2/3 rounded bg-white/5" />
+                </div>
+              </div>
+              <div className="space-y-4 pt-6 border-t border-white/5">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="h-3.5 w-24 rounded bg-white/5" />
+                  <div className="h-3.5 w-20 rounded bg-white/5" />
+                </div>
+                <div className="h-5 w-28 rounded bg-white/10" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : filteredGames.length > 0 ? (
         (searchTerm || activeTab === 'all') && (
           <VirtuosoGrid
             useWindowScroll
@@ -1114,10 +1305,10 @@ const App: React.FC = () => {
             <div className="text-center py-16 sm:py-20 border border-dashed border-white/10 rounded-xl px-4">
               <p className="text-gray-500 text-base sm:text-lg">未找到匹配的档案记录...</p>
               <button 
-                onClick={() => setSearchTerm('')}
-                className="mt-4 text-purple-400 hover:text-purple-300 text-sm underline"
+                onClick={resetSearchAndFilters}
+                className="mt-4 text-purple-400 hover:text-purple-300 text-sm underline cursor-pointer"
               >
-                清除检索条件
+                清除检索与筛选条件
               </button>
             </div>
           )
@@ -1193,7 +1384,7 @@ const App: React.FC = () => {
                     target="_blank"
                     rel="noreferrer"
                     onClick={() => {
-                      incrementGameViews(randomGame.id);
+                      handleGamePlay(randomGame.id);
                       setRandomGame(null);
                     }}
                     className="flex-[1.5] flex items-center justify-center gap-1.5 sm:gap-2 bg-gradient-to-r from-purple-600 to-blue-600 hover:from-purple-500 hover:to-blue-500 text-white py-2.5 sm:py-3 rounded-xl text-sm sm:text-base font-bold transition-all shadow-lg shadow-purple-500/20"

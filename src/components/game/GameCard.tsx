@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { GameData } from '../../types';
 import { Icons } from './Icon';
-import { CheckCircle2, Circle, Edit3 } from 'lucide-react';
+import { CheckCircle2, Circle, Edit3, Flame, ChevronDown, ChevronUp } from 'lucide-react';
 
 interface GameCardProps {
   game: GameData;
@@ -10,6 +10,7 @@ interface GameCardProps {
   onToggleSolved?: (id: string, isSolved: boolean) => Promise<void>;
   showNewTag?: boolean;
   views?: number;
+  weeklyLaunches?: number;
   priority?: boolean;
   isSolved?: boolean;
   userId?: string;
@@ -25,6 +26,7 @@ export const GameCard: React.FC<GameCardProps> = React.memo(({
   onToggleSolved,
   showNewTag,
   views = 0,
+  weeklyLaunches,
   priority = false,
   isSolved: initialSolved = false,
   userId,
@@ -33,7 +35,8 @@ export const GameCard: React.FC<GameCardProps> = React.memo(({
   const [isLoaded, setIsLoaded] = React.useState(false);
   const [isSolved, setIsSolved] = useState(initialSolved);
   const [isUpdating, setIsUpdating] = useState(false);
-  const imageFailedRef = React.useRef(false);
+  const [imgFailed, setImgFailed] = useState(false);
+  const [isDescExpanded, setIsDescExpanded] = useState(false);
 
   // 同步外部状态（当 App.tsx 加载完数据库数据后）
   React.useEffect(() => {
@@ -58,14 +61,20 @@ export const GameCard: React.FC<GameCardProps> = React.memo(({
       setIsUpdating(false);
     }
   };
-    // Resolve image source: if path is relative like "images/...", prefix with /data/
-    // Optimization: Check for .webp version if available or use as-is
+    // Resolve image source: bare filenames resolve under /images/
     const imgSrc = game.coverImage
         ? (game.coverImage.startsWith('http') || game.coverImage.startsWith('/')
                 ? game.coverImage
-                : `/data/${game.coverImage}`)
+                : `/images/${game.coverImage}`)
         : undefined;
-    const hasImageFailed = imgSrc ? failedImageSrc.has(imgSrc) : false;
+    const hasImageFailed = imgFailed || (imgSrc ? failedImageSrc.has(imgSrc) : false);
+    const hasLongDesc = (game.description || '').trim().length > 68;
+
+    React.useEffect(() => {
+      setImgFailed(false);
+      setIsLoaded(false);
+      setIsDescExpanded(false);
+    }, [imgSrc, game.id]);
   
   // Format platform text
   const platforms = [];
@@ -129,18 +138,15 @@ export const GameCard: React.FC<GameCardProps> = React.memo(({
                         height="260"
                         className={`w-full h-full object-cover opacity-50 sm:opacity-60 transition-all duration-700 ease-out group-hover:scale-105 ${isLoaded ? 'blur-0' : 'blur-lg scale-110'}`}
                         onLoad={() => setIsLoaded(true)}
-                        onError={(e) => {
-                            if (imageFailedRef.current) return;
-                            imageFailedRef.current = true;
-                            const src = (e.target as HTMLImageElement).src;
-                            failedImageSrc.add(src);
-                            (e.target as HTMLImageElement).src = `https://placehold.co/600x400/1e1e2e/FFF?text=${encodeURIComponent(game.title)}`;
+                        onError={() => {
+                            if (imgSrc) failedImageSrc.add(imgSrc);
+                            setImgFailed(true);
                             setIsLoaded(true);
                         }}
                     />
                 ) : (
-                    <div className="w-full h-full bg-gradient-to-r from-gray-800 via-gray-700 to-gray-900 flex items-center justify-center p-4">
-                        <div className="text-white text-lg sm:text-xl font-bold opacity-90 text-center leading-snug">
+                    <div className="w-full h-full bg-gradient-to-br from-[#1b162d] via-[#131424] to-[#0b0d17] flex items-center justify-center p-6">
+                        <div className="text-white/20 text-lg sm:text-xl font-bold tracking-wider text-center leading-snug select-none">
                             {game.title}
                         </div>
                     </div>
@@ -184,7 +190,14 @@ export const GameCard: React.FC<GameCardProps> = React.memo(({
                 </span>
             )}
 
-            <span className="px-1.5 py-0.5 rounded bg-purple-900/40 border border-purple-500/20 text-[9px] sm:text-[10px] text-purple-300 backdrop-blur-sm flex items-center gap-1">
+            {typeof weeklyLaunches === 'number' && (
+                <span className="px-1.5 py-0.5 rounded bg-orange-900/45 border border-orange-500/30 text-[9px] sm:text-[10px] text-orange-300 backdrop-blur-sm flex items-center gap-1" title="近 7 天站内启动次数">
+                    <Flame className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
+                    本周 {weeklyLaunches.toLocaleString()}
+                </span>
+            )}
+
+            <span className="px-1.5 py-0.5 rounded bg-purple-900/40 border border-purple-500/20 text-[9px] sm:text-[10px] text-purple-300 backdrop-blur-sm flex items-center gap-1" title="累计启动浏览量">
                 <Icons.Eye className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
                 {views.toLocaleString()}
             </span>
@@ -196,9 +209,21 @@ export const GameCard: React.FC<GameCardProps> = React.memo(({
         </h3>
 
         {/* Description */}
-        <p className="text-gray-400 text-[11px] sm:text-sm leading-relaxed mb-4 sm:mb-6 opacity-90 h-[4.5em] overflow-y-auto custom-scrollbar pr-1">
-            {game.description}
-        </p>
+        <div className="mb-4 sm:mb-5">
+            <p className={`text-gray-400 text-[11px] sm:text-sm leading-relaxed opacity-90 ${isDescExpanded ? '' : 'line-clamp-3 min-h-[4.5em]'}`}>
+                {game.description}
+            </p>
+            {hasLongDesc && (
+                <button
+                    type="button"
+                    onClick={() => setIsDescExpanded((prev) => !prev)}
+                    className="mt-1 inline-flex items-center gap-0.5 text-[10px] sm:text-xs text-purple-400/80 hover:text-purple-300 transition-colors cursor-pointer"
+                >
+                    <span>{isDescExpanded ? '收起简介' : '展开全文'}</span>
+                    {isDescExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                </button>
+            )}
+        </div>
 
         {/* Divider */}
         <div className="w-full h-px bg-white/10 mb-4 sm:mb-5" />

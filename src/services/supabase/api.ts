@@ -9,7 +9,7 @@ export const ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 let _apiBase: string | null = null;
 let _probePromise: Promise<string> | null = null;  // 防并发重复探测
 
-/** 探测直连 Supabase 是否可达，返回最优 base URL */
+/** 探测直连 Supabase 是否可达，返回最优 base URL（首次不阻塞首屏，默认先走同源 CF 代理） */
 export async function detectApiBase(): Promise<string> {
   if (_apiBase) return _apiBase;
 
@@ -26,40 +26,64 @@ export async function detectApiBase(): Promise<string> {
     } catch { /* ignore */ }
   }
 
-  // 已有探测进行中，复用结果
-  if (_probePromise) return _probePromise;
+  // 默认立刻使用同源 CF 代理（国内用户免去 600ms 探测白等），后台静默探测海外直连
+  _apiBase = '/api';
 
-  // 快速探测直连（0.6 秒超时，国内不通就尽快退到代理，不白等）
-  console.log('[选路] 探测直连...');
-  _probePromise = (async () => {
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 600);
-      const resp = await fetch(`${SUPABASE_DIRECT}/rest/v1/games?select=id&limit=1`, {
-        headers: { apikey: ANON_KEY },
-        signal: ctrl.signal,
-      });
-      clearTimeout(timer);
-      if (resp.ok) {
-        _apiBase = SUPABASE_DIRECT;
-        localStorage.setItem('sea_api_mode', JSON.stringify({ mode: 'direct', ts: Date.now() }));
-        console.log('[选路] 直连可达 → 直连 Supabase');
-        return _apiBase;
+  if (!_probePromise) {
+    _probePromise = (async () => {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 600);
+        const resp = await fetch(`${SUPABASE_DIRECT}/rest/v1/games?select=id&limit=1`, {
+          headers: { apikey: ANON_KEY },
+          signal: ctrl.signal,
+        });
+        clearTimeout(timer);
+        if (resp.ok) {
+          _apiBase = SUPABASE_DIRECT;
+          localStorage.setItem('sea_api_mode', JSON.stringify({ mode: 'direct', ts: Date.now() }));
+          console.log('[选路] 后台探测直连可达 → 后续切换直连 Supabase');
+          return _apiBase;
+        }
+      } catch {
+        // 超时或失败 → 保持代理
       }
-    } catch {
-      // 超时或失败 → 走代理
-    }
 
-    _apiBase = '/api';
-    localStorage.setItem('sea_api_mode', JSON.stringify({ mode: 'proxy', ts: Date.now() }));
-    console.log('[选路] 直连不可达 → CF 代理');
-    return _apiBase;
-  })();
+      localStorage.setItem('sea_api_mode', JSON.stringify({ mode: 'proxy', ts: Date.now() }));
+      console.log('[选路] 保持 CF 代理');
+      return '/api';
+    })().finally(() => {
+      _probePromise = null;
+    });
+  }
 
+  return _apiBase;
+}
+
+const GAMES_CACHE_KEY = 'sea_games_cache_v1';
+const GAMES_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
+/** 读取本地缓存的游戏列表，用于回访秒开（随后由网络请求静默刷新） */
+export function getCachedGames(): GameData[] | null {
   try {
-    return await _probePromise;
-  } finally {
-    _probePromise = null;
+    const raw = localStorage.getItem(GAMES_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed?.data) || parsed.data.length === 0) return null;
+    if (Date.now() - Number(parsed.ts || 0) > GAMES_CACHE_TTL_MS) return null;
+    return parsed.data as GameData[];
+  } catch {
+    return null;
+  }
+}
+
+/** 写入本地游戏列表缓存 */
+export function saveCachedGames(games: GameData[]) {
+  if (!games.length) return;
+  try {
+    localStorage.setItem(GAMES_CACHE_KEY, JSON.stringify({ ts: Date.now(), data: games }));
+  } catch {
+    // 隐私模式或存储配额满时静默忽略
   }
 }
 
@@ -185,15 +209,17 @@ export async function fetchAllGames(): Promise<GameData[]> {
   return (data || []).map(mapGameRow);
 }
 
-export async function incrementGameViews(gameId: string) {
+export async function incrementGameViews(gameId: string): Promise<boolean> {
   try {
     await apiFetch('/rest/v1/rpc/record_game_launch', {
       method: 'POST',
       body: { target_id: gameId },
       timeout: 8000,
     });
+    return true;
   } catch (err) {
     console.error('Error incrementing views:', err);
+    return false;
   }
 }
 
